@@ -1191,6 +1191,14 @@ static inline bool task_is_latency_sensitive(struct task_struct *p)
 	if (p->static_prio > NICE_TO_PRIO(0))
 		return false;
 
+	/*
+	 * Urgent Android audio, SurfaceFlinger/RenderEngine, HwBinder/Binder,
+	 * and HIGHPRI workqueue threads run at negative nice in non-top-app
+	 * cgroups without permanent uclamp.min boosts.
+	 */
+	if (p->static_prio < NICE_TO_PRIO(0))
+		return true;
+
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 	if (READ_ONCE(task_group(p)->latency_sensitive))
 		return true;
@@ -7215,9 +7223,12 @@ requeue_delayed_entity(struct sched_entity *se)
 		u64 new_slice = se_default_slice(se);
 
 		if (se->slice != new_slice) {
-			se->slice = new_slice;
 			if (se != cfs_rq->curr)
-				min_vruntime_cb_propagate(&se->run_node, NULL);
+				__dequeue_entity(cfs_rq, se);
+			se->slice = new_slice;
+			se->deadline = se->vruntime + calc_delta_fair(new_slice, se);
+			if (se != cfs_rq->curr)
+				__enqueue_entity(cfs_rq, se);
 		}
 	}
 
@@ -7255,6 +7266,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	if (!p->se.sched_delayed || (flags & ENQUEUE_DELAYED))
 		util_est_enqueue(&rq->cfs, p);
 
+	should_iowait_boost = p->in_iowait;
+	trace_android_rvh_set_iowait(p, rq, &should_iowait_boost);
+
 	if (flags & ENQUEUE_DELAYED) {
 		requeue_delayed_entity(se);
 		slice = cfs_rq_min_slice(cfs_rq_of(se));
@@ -7267,18 +7281,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 				min_vruntime_cb_propagate(&se->run_node, NULL);
 			slice = cfs_rq_min_slice(cfs_rq);
 		}
+		cpufreq_update_util(rq, should_iowait_boost ? SCHED_CPUFREQ_IOWAIT : 0);
 		return;
 	}
-
-	/*
-	 * If in_iowait is set, the code below may not trigger any cpufreq
-	 * utilization updates, so do it here explicitly with the IOWAIT flag
-	 * passed.
-	 */
-	should_iowait_boost = p->in_iowait;
-	trace_android_rvh_set_iowait(p, rq, &should_iowait_boost);
-	if (should_iowait_boost)
-		cpufreq_update_util(rq, SCHED_CPUFREQ_IOWAIT);
 
 	if (task_new && se->sched_delayed)
 		h_nr_runnable = 0;
@@ -7343,6 +7348,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 
 	/* At this point se is NULL and we are at root level*/
 	add_nr_running(rq, 1);
+	cpufreq_update_util(rq, should_iowait_boost ? SCHED_CPUFREQ_IOWAIT : 0);
 
 	/*
 	 * Since new tasks are assigned an initial util_avg equal to
@@ -9108,7 +9114,7 @@ set_preempt_buddy(struct cfs_rq *cfs_rq, int wake_flags,
  * multiple tasks must be woken up.
  */
 static inline enum preempt_wakeup_action
-preempt_sync(struct rq *rq, int wake_flags,
+preempt_sync(struct rq *rq, struct task_struct *p, int wake_flags,
 	     struct sched_entity *pse, struct sched_entity *se)
 {
 	u64 threshold, delta;
@@ -9118,6 +9124,15 @@ preempt_sync(struct rq *rq, int wake_flags,
 	 * though it is likely harmless.
 	 */
 	WARN_ON_ONCE(!(wake_flags & WF_TTWU));
+
+	/*
+	 * Synchronous handoffs (Binder, futex, AudioFlinger FMQ, RenderThread
+	 * -> SurfaceFlinger) to latency-sensitive tasks regularly complete in
+	 * well under sysctl_sched_migration_cost (500us). Allow pick_eevdf()
+	 * to switch immediately if @pse is lag-eligible.
+	 */
+	if (task_is_latency_sensitive(p))
+		return PREEMPT_WAKEUP_SHORT;
 
 	threshold = sysctl_sched_migration_cost;
 	delta = rq_clock_task(rq) - se->exec_start;
@@ -9141,7 +9156,7 @@ preempt_sync(struct rq *rq, int wake_flags,
 	if (entity_before(pse, se) && delta >= threshold)
 		return PREEMPT_WAKEUP_SHORT;
 
-	return PREEMPT_WAKEUP_NONE;
+	return PREEMPT_WAKEUP_PICK;
 }
 
 /*
@@ -9226,6 +9241,9 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int 
 	 * current's slice protection in order to allow preemption.
 	 */
 	if (sched_feat(PREEMPT_SHORT) && (pse->slice < se->slice)) {
+		if (sched_feat(NEXT_BUDDY) &&
+		    !(wake_flags & WF_FORK) && !pse->sched_delayed)
+			set_preempt_buddy(cfs_rq, wake_flags, pse, se);
 		preempt_action = PREEMPT_WAKEUP_SHORT;
 		goto pick;
 	}
@@ -9249,7 +9267,7 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int 
 		 * waker and less likely to be cache hot.
 		 */
 		if (wake_flags & WF_SYNC)
-			preempt_action = preempt_sync(rq, wake_flags, pse, se);
+			preempt_action = preempt_sync(rq, p, wake_flags, pse, se);
 	}
 
 	switch (preempt_action) {

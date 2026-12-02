@@ -48,6 +48,7 @@ struct sugov_cpu {
 	bool			iowait_boost_pending;
 	unsigned int		iowait_boost;
 	u64			last_update;
+	u64			last_iowait_update;
 
 	unsigned long		util;
 	unsigned long		bw_min;
@@ -321,6 +322,7 @@ static bool sugov_iowait_reset(struct sugov_cpu *sg_cpu, u64 time,
 
 	sg_cpu->iowait_boost = set_iowait_boost ? IOWAIT_BOOST_MIN : 0;
 	sg_cpu->iowait_boost_pending = set_iowait_boost;
+	sg_cpu->last_iowait_update = time;
 
 	return true;
 }
@@ -357,6 +359,7 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 	if (sg_cpu->iowait_boost_pending)
 		return;
 	sg_cpu->iowait_boost_pending = true;
+	sg_cpu->last_iowait_update = time;
 
 	/* Double the boost at each request */
 	if (sg_cpu->iowait_boost) {
@@ -399,17 +402,26 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 		return 0;
 
 	if (!sg_cpu->iowait_boost_pending) {
-		/*
-		 * No boost pending; reduce the boost value.
-		 */
-		sg_cpu->iowait_boost >>= 1;
-		if (sg_cpu->iowait_boost < IOWAIT_BOOST_MIN) {
-			sg_cpu->iowait_boost = 0;
-			return 0;
-		}
-	}
+		s64 delta_ns = time - sg_cpu->last_iowait_update;
 
-	sg_cpu->iowait_boost_pending = false;
+		/*
+		 * With FIE bypassing sugov_should_update_freq(), shared-policy
+		 * updates run on every wakeup across sibling CPUs. Only halve
+		 * iowait_boost once per rate-limit window instead of wiping it
+		 * out within microseconds.
+		 */
+		if (delta_ns >= sg_cpu->sg_policy->freq_update_delay_ns) {
+			sg_cpu->last_iowait_update = time;
+			sg_cpu->iowait_boost >>= 1;
+			if (sg_cpu->iowait_boost < IOWAIT_BOOST_MIN) {
+				sg_cpu->iowait_boost = 0;
+				return 0;
+			}
+		}
+	} else {
+		sg_cpu->iowait_boost_pending = false;
+		sg_cpu->last_iowait_update = time;
+	}
 
 	/*
 	 * sg_cpu->util is already in capacity scale; convert iowait_boost
