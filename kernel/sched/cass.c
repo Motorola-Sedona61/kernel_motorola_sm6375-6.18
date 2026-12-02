@@ -27,15 +27,26 @@
 
 struct cass_cpu_cand {
 	int cpu;
+	bool can_preempt;
 	unsigned int exit_lat;
 	unsigned long cap;
 	unsigned long cap_max;
-	unsigned long cap_no_therm;
 	unsigned long cap_orig;
 	unsigned long eff_util;
 	unsigned long hard_util;
 	unsigned long util;
 };
+
+static __always_inline
+unsigned int cass_nr_runnable(const struct rq *rq)
+{
+	unsigned int queued = READ_ONCE(rq->cfs.h_nr_queued);
+	unsigned int runnable = READ_ONCE(rq->cfs.h_nr_runnable);
+	unsigned int delayed = queued > runnable ? queued - runnable : 0;
+	unsigned int nr = READ_ONCE(rq->nr_running);
+
+	return nr > delayed ? nr - delayed : 0;
+}
 
 static __always_inline
 void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync)
@@ -72,9 +83,6 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync)
 	 * CFS and RT tasks when CASS selects a CPU for them.
 	 */
 	c->cap = c->cap_max - min(c->hard_util, c->cap_max - 1);
-
-	/* Get the current capacity with thermal pressure excluded */
-	c->cap_no_therm = c->cap_orig - min(c->hard_util, c->cap_orig - 1);
 }
 
 /*
@@ -101,6 +109,10 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 #define cass_cmp(a, b) ({ res = (a) - (b); })
 #define cass_eq(a, b) ({ res = (a) == (b); })
 	long res;
+
+	/* For RT tasks, always prefer a CPU where @p can run immediately */
+	if (cass_cmp(a->can_preempt, b->can_preempt))
+		goto done;
 
 	/* Prefer the CPU that's not overloaded */
 	if (cass_cmp(b->eff_util / b->cap_max, a->eff_util / a->cap_max))
@@ -205,11 +217,20 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		/*
 		 * Check if this CPU is idle or only has SCHED_IDLE tasks. For
 		 * sync wakes, treat the current CPU as idle if @current is the
-		 * only running task.
+		 * only runnable task (excluding EEVDF delayed-dequeue entities)
+		 * and @p will not be stranded behind an active RT/DL waker.
+		 * Avoid treating CPUs busy with softirqs as idle for RT wakes.
 		 */
 		curr->cpu = cpu;
-		if ((sync && cpu == this_cpu && rq->nr_running == 1) ||
-		    available_idle_cpu(cpu) || sched_idle_cpu(cpu)) {
+		curr->can_preempt = !rt ||
+				    (!dl_task(rq->curr) &&
+				     p->prio < READ_ONCE(rq->rt.highest_prio.curr) &&
+				     !cpu_busy_with_softirqs(cpu));
+		if (!(rt && cpu_busy_with_softirqs(cpu)) &&
+		    ((sync && cpu == this_cpu && cass_nr_runnable(rq) == 1 &&
+		      (current->sched_class == &fair_sched_class ||
+		       (rt && rt_task(current) && p->prio < current->prio))) ||
+		     available_idle_cpu(cpu) || sched_idle_cpu(cpu))) {
 			/*
 			 * A non-idle candidate may be better for energy
 			 * efficiency when @p is uclamp boosted above @curr's
@@ -261,25 +282,22 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		 */
 		curr->eff_util = max(curr->util + curr->hard_util, uc_min);
 
-		/* Clamp the utilization to the minimum performance threshold */
-		if (curr->util < uc_min)
-			curr->util = uc_min;
+		/*
+		 * Include non-CFS (RT/DL/IRQ) utilization before clamping so a
+		 * CPU busy with RT or IRQ work and zero CFS util_avg is never
+		 * mistaken for a 0%-utilized candidate.
+		 */
+		curr->util = curr->eff_util;
 
 		/*
 		 * Calculate the relative utilization for this CPU candidate
 		 * without thermal pressure included. Thermal pressure needs to
 		 * be disregarded in order to fairly distribute load such that
 		 * higher P-states aren't pushed on CPUs that are throttled to a
-		 * lesser degree. For example, if CPU A were throttled to 50% of
-		 * its maximum possible capacity, and CASS targeted 20% relative
-		 * load on all CPUs, CPU A would receive (20% * 50%) = 10% load
-		 * relative to its maximum possible P-state. This burden would
-		 * then be redistributed to other CPUs, causing a load imbalance
-		 * that would reduce CASS's energy efficiency due to
-		 * disproportionate P-states.
+		 * lesser degree.
 		 */
 		curr->util =
-			curr->util * SCHED_CAPACITY_SCALE / curr->cap_no_therm;
+			curr->util * SCHED_CAPACITY_SCALE / curr->cap_orig;
 
 		/*
 		 * Check if this CPU is better than the best CPU found so far.
